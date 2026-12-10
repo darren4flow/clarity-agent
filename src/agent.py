@@ -534,6 +534,7 @@ async def websocket_handler(websocket: WebSocket):
                     if stream_manager and stream_manager.is_active:
                         # Store prompt name and content names if provided
                         if event_type == "promptStart":
+                            stream_manager.configure_local_window_tools(data["event"]["promptStart"])
                             stream_manager.prompt_name = data["event"]["promptStart"][
                                 "promptName"
                             ]

@@ -28,6 +28,7 @@ from tools.delete_event_tool import delete_event
 from tools.update_event_tool import update_event
 from tools.read_events_tool import read_events
 from tools.open_event_tool import open_event
+from tools.scheduling_windows_tool import TOOL as WINDOWS_TOOL, SPEC as WINDOWS_SPEC, SchedulingWindows
 
 # Suppress warnings
 warnings.filterwarnings("ignore")
@@ -74,6 +75,12 @@ class S2sSessionManager:
         self.region = region
         self.user_id = user_id
         self.timezone = timezone
+        self.scheduling_windows = (
+            SchedulingWindows(ddb_client, user_id, timezone)
+            if os.environ.get("CLARITY_LOCAL_SCHEDULING_WINDOWS") == "1" else None
+        )
+        self._window_user_transcripts = {}
+        self._window_lock = asyncio.Lock()
         
         # Audio and output queues with size limits to prevent memory issues
         self.audio_input_queue = asyncio.Queue(maxsize=100)  # Limit to 100 audio chunks (~2-3 seconds of audio)
@@ -106,6 +113,33 @@ class S2sSessionManager:
         
         # Track active tool processing tasks
         self.tool_processing_tasks = set()
+
+    def configure_local_window_tools(self, prompt_start):
+        if self.scheduling_windows is None:
+            return
+        settings = prompt_start.setdefault("toolConfiguration", {})
+        tools = settings.setdefault("tools", [])
+        settings["tools"] = [
+            tool for tool in tools if tool.get("toolSpec", {}).get("name") != WINDOWS_TOOL
+        ] + [WINDOWS_SPEC]
+
+    def observe_window_transcript(self, event_name, event_data):
+        if self.scheduling_windows is None:
+            return
+        content_id = event_data.get("contentId")
+        if not content_id:
+            return
+        if event_name == "contentStart" and event_data.get("role") == "USER":
+            if self.content_generation_stage_by_id.get(content_id) == "FINAL":
+                self._window_user_transcripts[content_id] = []
+        elif content_id in self._window_user_transcripts and event_name == "textOutput":
+            text = event_data.get("content")
+            if isinstance(text, str) and event_data.get("role", "USER") == "USER":
+                self._window_user_transcripts[content_id].append(text)
+        elif content_id in self._window_user_transcripts and event_name == "contentEnd":
+            chunks = self._window_user_transcripts.pop(content_id)
+            if chunks:
+                self.scheduling_windows.observe_user(" ".join(chunks))
 
     async def _emit_fatal_stream_error(self, message, code="BEDROCK_STREAM_FATAL"):
         """Emit a terminal stream error for websocket forwarding logic."""
@@ -334,6 +368,8 @@ class S2sSessionManager:
                                 "content": event_data.get("content", "")
                             })
                         
+                        self.observe_window_transcript(event_name, event_data)
+
                         # Handle tool use detection
                         if event_name == 'toolUse':
                             self.toolUseContent = event_data
@@ -519,6 +555,10 @@ class S2sSessionManager:
                 )}
             if toolName == "create_event":
                 result = create_event(ddb_client, lambda_client, self.user_id, content, self.timezone)
+            elif toolName == WINDOWS_TOOL and self.scheduling_windows is not None:
+                async with self._window_lock:
+                    result = await asyncio.to_thread(self.scheduling_windows.execute, content)
+                result["tool_name"] = WINDOWS_TOOL
             elif toolName == "delete_event":
                 result = delete_event(ddb_client, bedrock_client, opensearch_client, self.user_id, content, self.timezone)
             elif toolName == "read_events":
