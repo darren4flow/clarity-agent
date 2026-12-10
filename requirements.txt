@@ -89,3 +89,4 @@ uvicorn==0.38.0
 virtualenv==20.35.4
 wcwidth==0.2.14
 websockets==15.0.1
+PyJWT[crypto]==2.15.1

@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s2s_session_manager import S2sSessionManager
 from s2s_events import S2sEvent
+from voice_identity import VoiceIdentityError, resolve_voice_user_id
 
 # configure logging for stdout
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -407,7 +408,15 @@ async def websocket_handler(websocket: WebSocket):
                             await websocket.close(code=1008)
                             break
 
-                        init_user_id = data.get("userId")
+                        try:
+                            init_user_id = await asyncio.to_thread(
+                                resolve_voice_user_id, data.pop("idToken", None), data.get("userId")
+                            )
+                        except VoiceIdentityError:
+                            logger.warning("Voice connection rejected: identity verification failed")
+                            await websocket.send_json({"type":"error", "message":"Voice authentication failed"})
+                            await websocket.close(code=1008)
+                            break
                         init_timezone = data.get("timezone")
 
                         if not init_user_id or not init_timezone:
@@ -441,9 +450,8 @@ async def websocket_handler(websocket: WebSocket):
                         user_id = init_user_id
                         timezone = init_timezone
                         init_received = True
-                        logger.info(
-                            f"Init payload accepted for userId={user_id}, timezone={timezone}"
-                        )
+                        logger.info("Voice connection authenticated")
+                        await websocket.send_json({"type": "init_ok"})
                         continue
 
                     if "event" not in data:
